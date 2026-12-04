@@ -24,24 +24,45 @@ def initialize(state, original):
     data = {'original': str(src), 'original_sha': digest(src), 'stage': 0, 'attempts': 0, 'events': []}
     p.write_text(json.dumps(data, indent=2))
 
+def check_edit(state):
+    d = json.loads(private(state).read_text())
+    if digest(d['original']) != d['original_sha']: raise ValueError('Original changed')
+    if d['stage'] != 2 or d.get('awaiting_confirmation'):
+        raise ValueError('Edit not allowed at this stage')
+    if d['attempts'] and d.get('approved_attempt') != d['attempts']+1:
+        raise ValueError('Explicit user confirmation required before retry')
+    return d
+
+def approve_retry(state, evidence, plan):
+    p = private(state); d = json.loads(p.read_text())
+    if digest(d['original']) != d['original_sha']: raise ValueError('Original changed')
+    if not d.get('awaiting_confirmation') or d['stage'] != 3:
+        raise ValueError('No failed fidelity review awaiting confirmation')
+    if not evidence.strip() or not plan.strip(): raise ValueError('User confirmation and approved plan required')
+    d['events'].append({'step':'approve-retry','evidence':evidence,'plan':plan,'attempt':d['attempts']+1})
+    d.update(awaiting_confirmation=False, approved_attempt=d['attempts']+1, stage=2)
+    p.write_text(json.dumps(d,indent=2)); return d
+
 def advance(state, step, evidence, *, image=None, mode=None, source=None, passed=False, crown=None, chin=None, center=None):
     p = private(state)
     d = json.loads(p.read_text())
     if digest(d['original']) != d['original_sha']: raise ValueError('Original changed')
+    if d.get('awaiting_confirmation'): raise ValueError('Awaiting explicit user confirmation; use approve-retry')
     if d['stage'] >= len(STEPS) or STEPS[d['stage']] != step: raise ValueError('Wrong stage or already finished')
     if not evidence.strip(): raise ValueError('Evidence required')
     for key in ('candidate','output'):
         if key in d and digest(d[key]) != d[key+'_sha']: raise ValueError(key+' changed')
     if step == 'edit':
-        if d['attempts'] >= 3: raise ValueError('Retry limit reached')
+        check_edit(state)
         if mode != 'reference-edit' or not source or digest(source) != d['original_sha'] or not image:
             raise ValueError('Verified original reference-image edit required; text generation forbidden')
         candidate = private(image)
         if candidate == private(d['original']): raise ValueError('Candidate must be separate')
         d.update(candidate=str(candidate),candidate_sha=digest(candidate),attempts=d['attempts']+1)
+        d.pop('approved_attempt',None)
     elif step == 'fidelity' and not passed:
         d['events'].append({'step':step,'passed':False,'evidence':evidence})
-        d.pop('candidate'); d.pop('candidate_sha'); d['stage']=2
+        d.pop('candidate'); d.pop('candidate_sha'); d['awaiting_confirmation']=True
         p.write_text(json.dumps(d,indent=2)); return d
     elif step == 'crop':
         if not passed or not image or None in (crown,chin,center): raise ValueError('Approved candidate landmarks required')
@@ -65,7 +86,11 @@ def main():
     sub=p.add_subparsers(dest='cmd',required=True)
     i=sub.add_parser('init'); i.add_argument('state'); i.add_argument('original')
     a=sub.add_parser('advance'); a.add_argument('state'); a.add_argument('step',choices=STEPS); a.add_argument('--evidence',required=True); a.add_argument('--pass',dest='passed',action='store_true'); a.add_argument('--image'); a.add_argument('--source'); a.add_argument('--mode'); a.add_argument('--crown',type=float); a.add_argument('--chin',type=float); a.add_argument('--center',type=float)
+    k=sub.add_parser('check-edit'); k.add_argument('state')
+    r=sub.add_parser('approve-retry'); r.add_argument('state'); r.add_argument('--evidence',required=True); r.add_argument('--plan',required=True)
     v=p.parse_args()
     if v.cmd=='init': initialize(v.state,v.original)
+    elif v.cmd=='check-edit': check_edit(v.state); print('Edit authorized for one attempt')
+    elif v.cmd=='approve-retry': approve_retry(v.state,v.evidence,v.plan); print('Retry authorized for one attempt')
     else: print(json.dumps(advance(v.state,v.step,v.evidence,image=v.image,mode=v.mode,source=v.source,passed=v.passed,crown=v.crown,chin=v.chin,center=v.center),indent=2))
 if __name__=='__main__': main()
