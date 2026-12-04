@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from PIL import Image
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
-from gate import initialize, advance
+from gate import initialize, advance, check_edit, approve_retry
 
 class GateTests(unittest.TestCase):
     def test_order_and_reference(self):
@@ -17,11 +17,19 @@ class GateTests(unittest.TestCase):
             advance(st,'rules','synthetic rules',passed=True)
             advance(st,'analysis','synthetic analysis',passed=True)
             with self.assertRaises(ValueError): advance(st,'edit','test',image=cand,source=src,mode='text-to-image')
-            for _ in range(3):
+            for i in range(4):
+                check_edit(st)
                 advance(st,'edit','synthetic edit',image=cand,source=src,mode='reference-edit')
                 with self.assertRaises(ValueError): advance(st,'crop','skip',passed=True)
                 advance(st,'fidelity','synthetic rejection')
-            with self.assertRaises(ValueError): advance(st,'edit','test',image=cand,source=src,mode='reference-edit')
+                with self.assertRaises(ValueError): check_edit(st)
+                with self.assertRaises(ValueError): advance(st,'edit','test',image=cand,source=src,mode='reference-edit')
+                with self.assertRaises(ValueError): advance(st,'fidelity','skip',passed=True)
+                with self.assertRaises(ValueError): approve_retry(st,'','synthetic plan')
+                with self.assertRaises(ValueError): approve_retry(st,'synthetic approval','')
+                if i < 3:
+                    approve_retry(st,'synthetic user approval','synthetic plan')
+                    with self.assertRaises(ValueError): approve_retry(st,'duplicate','synthetic plan')
     def test_delivery_and_mutation(self):
         with tempfile.TemporaryDirectory() as tmp:
             p=Path(tmp); src=p/'src.png'; cand=p/'candidate.png'; st=p/'state.json'; out=p/'out.jpg'
