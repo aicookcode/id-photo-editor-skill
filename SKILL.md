@@ -1,19 +1,46 @@
 ---
 name: id-photo-editor
-description: Edit and validate an uploaded real ID or visa photograph without replacing the person. Use for passport, Hong Kong TTPS, and other official photo preparation. Require original-image binding, sequential review gates, uniform crop and actual file validation.
+description: 基于用户上传的真实照片进行证件照编辑、规格校准和质量验收。适用于护照、签证、香港高才通等证件照的制作与检查。必须绑定原图，禁止文生图替换人物，按八阶段流程逐项验收，使用程序实现等比例裁剪、缩放和真实文件检测。
 ---
-# Mandatory workflow (fail closed)
-Keep the original immutable and private. Keep all images, hashes, landmarks, logs and reports outside source control. Never generate a person from text. Never substitute a previous generated portrait for the original. Read references/hong-kong-ttps.md when applicable; distinguish official requirements from user targets and verify whether editing is allowed.
 
-Use scripts/gate.py for every stage, in order. Its private state file is not a report of truth: record evidence only after performing the actual step. The gate verifies file hashes and ordering, not facial identity or tool provenance. Do not fabricate confirmations. Stop if a required capability or evidence is missing.
+# 证件照编辑与质量验收
 
-1. Rules: verify official source and target parameters; record evidence.
-2. Original analysis: open the exact user attachment, measure actual file properties and landmarks, document allowed edits and planned crop. Never call the model before steps 1 and 2 pass.
-3. Edit: use reference-image editing with the exact original image attached and verifiable tool input. Do not use text-to-image or a generic description of the person. Restrict changes to requested background, clothing and light; preserve hair, eyes, nose, mouth, face outline, expression, proportions and texture. If the tool cannot explicitly bind the original or provide evidence, STOP; recommend a real retake. Record original and candidate hashes, edit mode and tool evidence. No traditional cutout, face warp or beautification.
-4. Original fidelity review: compare candidate and original side by side at comparable scale. Reject any visible change in face shape, hair, individual features or expression; unknown is not pass. A human visual review is not biometric proof. Reject before crop, retry from original only (maximum 3 attempts). Never reuse rejected candidate.
-5. Precise calibration: run gate crop with actual candidate landmarks. The underlying photo.py computes one uniform scale and refuses out-of-bounds crops. Do not stretch or synthesize missing pixels. Record output hash.
-6. Numeric check: reopen exact output, measure final landmarks independently, run photo.inspect; do not infer actual landmarks from target parameters. A failed check stops delivery.
-7. Visual check: inspect final output at full resolution for fidelity, edge quality, background, lighting, clothes, expression, clarity, visible marks and framing. Unknown is not pass. Recheck original comparison. Record evidence.
-8. Delivery: only use gate delivery after all preceding gates pass and the source, candidate and export hashes still match. Provide standalone JPEG and separate actual-data report; disclose manual estimates, limitations and official acceptance uncertainty. If blocked, provide failure reason, not a compliant photo.
+## 核心原则
 
-Use `python scripts/gate.py --help` for commands. Direct photo.py is a low-level utility, not an approval mechanism. On numeric/visual failure fix the affected stage and repeat dependent gates in a new private run; never waive failed requirements. The model must not publish intermediate candidates as approved outputs.
+- 始终以用户上传的原始照片为唯一人物基准，保护原图和个人数据。
+- 禁止根据文字描述重新生成人物；禁止使用已生成的人像替代原图。
+- 仅使用原图编辑模型处理获准修改的视觉区域，不使用传统抠图、面部变形或美颜。
+- 使用程序进行等比例裁剪、缩放、编码和数据检测，不依赖生图模型精确控制像素。
+- 每个阶段必须通过验收才能进入下一阶段；缺少证据或无法确认时停止，不得虚报通过。
+
+## 强制执行流程
+
+按以下顺序调用 `scripts/gate.py`，记录实际执行证据。脚本只验证流程顺序及文件关联，不能独立证明人物真实性或模型调用来源。不得伪造证据。
+
+### 01 读取规则（rules）
+核对当前证件类型的官方要求，区分强制规则、参考标准和用户指定参数。香港高才通读取 `references/hong-kong-ttps.md`。确认允许的照片处理范围；如官方禁止相关编辑或规定不明确，说明风险并优先建议重新拍摄。记录规则依据及目标数值。
+
+### 02 分析原图（analysis）
+打开并锁定用户原始附件，读取真实尺寸、格式、文件大小及色彩模式，定位头顶、下巴和面部中心。逐项列出不符合的内容、修改方式和目标值。保留原图不变。前两阶段未通过，不得调用生图模型。
+
+### 03 原图局部编辑（edit）
+必须使用明确绑定原始照片、且可核实输入的图片编辑模式。仅编辑用户授权的背景、衣服颜色和光影。保护原有头型、脸型、发型、发际线、五官、耳朵、表情、皮肤特征及人物比例。不得拉伸人物、重新绘制五官或添加文字、水印及检测表。无法核实原图绑定或编辑模式时立即停止，不得改用文生图。记录原图与候选图的哈希、编辑模式和实际工具证据。
+
+### 04 人物真实性验收（fidelity）
+将候选图与原图按相近尺度对照，检查头型、发型、脸型、五官相对位置、表情和个人特征。发现可见变化或不能确认时拒绝候选图，不得进入裁剪。仅从原图返工，最多三次尝试；失败后停止。视觉比对不等于生物识别证明。
+
+### 05 精确构图校准（crop）
+使用候选图实际定位坐标，通过 `scripts/gate.py` 调用 `scripts/photo.py` 计算裁剪范围。横纵使用同一缩放倍率；禁止单独拉长头部、压缩脸部、越界裁剪或凭空补像素。输出目标尺寸和编码的独立照片，记录变换参数及文件哈希。
+
+### 06 客观数据检测（numeric）
+重新打开实际输出文件，独立定位最终头顶与下巴，执行数值检查。核对尺寸、比例、格式、字节数、色彩模式、顶部留白、头部占比及背景抽样。不得把目标值或推算值冒充实测值。任何必检项目失败均禁止交付。
+
+### 07 视觉质量检测（visual）
+按原图与最终图对照，逐项检查人物真实性、发丝和耳侧边缘、背景均匀度、阴影、高光、肤色、衣服颜色、表情、清晰度、可见水印及构图。标明客观测量、视觉估计和无法确认项；未知不得视为通过。
+
+### 08 最终交付（delivery）
+仅当全部前置关卡通过、原图及中间文件和最终文件哈希一致时执行交付。输出独立照片和真实检测报告，逐项列出规则、实际数据、检查方式及结论。说明无法证明的事项与官方审核不确定性。未通过时只报告失败原因，不将候选图标为合格成品。
+
+## 执行与返工
+
+运行 `python scripts/gate.py --help` 查看流程命令。 `scripts/photo.py` 仅是底层几何和编码工具，不能替代交付验收。数值或视觉验收失败时修正对应阶段，在新的私有任务记录中重新执行受影响及后续关卡，不得降低标准或跳过失败项。保留已经通过的视觉内容，禁止以失败候选图作为人物基准。所有照片和检测记录仅在私有工作目录处理。
