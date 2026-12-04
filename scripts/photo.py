@@ -4,7 +4,7 @@ import io
 import json
 import math
 from pathlib import Path
-from PIL import Image, ImageOps
+from PIL import Image, ImageOps, ImageDraw, ImageFilter, ImageChops
 
 W, H, LIMIT = 1280, 1600, 5_000_000
 
@@ -20,6 +20,40 @@ def crop_box(size, crown, chin, center):
         raise ValueError('Crop outside source; do not stretch or invent pixels')
     return box
 
+def white_samples(im):
+    w,h = im.size
+    return [im.getpixel((int(w*x),int(h*y))) for x,y in ((.02,.02),(.5,.02),(.98,.02),(.02,.25),(.98,.25))]
+
+def calibrate_white(im):
+    # Correct only nearly white neutral pixels connected to the outer border.
+    # Keep a four-pixel safety buffer around non-white regions; no subject cutout.
+    if im.mode != 'RGB': raise ValueError('RGB required')
+    r,g,b=im.split()
+    lo=ImageChops.darker(ImageChops.darker(r,g),b)
+    hi=ImageChops.lighter(ImageChops.lighter(r,g),b)
+    mask=ImageChops.multiply(lo.point(lambda x: 255 if x>=248 else 0),ImageChops.subtract(hi,lo).point(lambda x: 255 if x<=3 else 0))
+    padded=ImageOps.expand(mask,border=1,fill=255)
+    ImageDraw.floodfill(padded,(0,0),128)
+    connected=padded.crop((1,1,im.width+1,im.height+1)).point(lambda x: 255 if x==128 else 0)
+    safe=connected.filter(ImageFilter.MinFilter(9))
+    out=Image.composite(Image.new('RGB',im.size,'white'),im,safe)
+    changed=ImageChops.difference(out,im).convert('RGB')
+    r,g,b=changed.split()
+    count=ImageChops.lighter(ImageChops.lighter(r,g),b).point(lambda x: 255 if x else 0).histogram()[255]
+    return out,count
+
+def encode_white_jpeg(im):
+    corrected,count=calibrate_white(im)
+    for quality in (95,100,90,85,80,75,70,65,60,55,50,45,40):
+        buf=io.BytesIO()
+        corrected.save(buf,'JPEG',quality=quality,subsampling=0,dpi=(300,300))
+        data=buf.getvalue()
+        if len(data)>LIMIT: continue
+        with Image.open(io.BytesIO(data)) as decoded:
+            if all(x==(255,255,255) for x in white_samples(decoded.convert('RGB'))):
+                return data,quality,count
+    raise ValueError('White background samples or JPEG size failed after encoding; do not recolor subject or waive rule')
+
 def export(source, destination, crown, chin, center):
     if Path(source).resolve() == Path(destination).resolve():
         raise ValueError('Keep source immutable')
@@ -28,13 +62,9 @@ def export(source, destination, crown, chin, center):
         box = crop_box(im.size,crown,chin,center)
         out = im.resize((W,H),Image.Resampling.LANCZOS,box=box)
         scale = H/(box[3]-box[1])
-    for quality in range(95,39,-5):
-        buf = io.BytesIO()
-        out.save(buf,'JPEG',quality=quality,subsampling=0,dpi=(300,300))
-        if len(buf.getvalue()) <= LIMIT:
-            Path(destination).write_bytes(buf.getvalue())
-            return {'crop_box':box,'scale_x':scale,'scale_y':scale,'quality':quality}
-    raise ValueError('JPEG exceeds limit')
+    data,quality,count=encode_white_jpeg(out)
+    Path(destination).write_bytes(data)
+    return {'crop_box':box,'scale_x':scale,'scale_y':scale,'quality':quality,'background_pixels_corrected':count}
 
 def inspect(path, crown=None, chin=None):
     with Image.open(path) as im:
@@ -42,8 +72,7 @@ def inspect(path, crown=None, chin=None):
         w,h = im.size
         n = Path(path).stat().st_size
         rgb = im.convert('RGB')
-        points = [(int(w*x),int(h*y)) for x,y in ((.02,.02),(.5,.02),(.98,.02),(.02,.25),(.98,.25))]
-        samples = [rgb.getpixel(p) for p in points]
+        samples = white_samples(rgb)
         checks = {'jpeg':im.format=='JPEG','dimensions':(w,h)==(W,H),'ratio':w*5==h*4,'bytes':n<=LIMIT,'rgb':im.mode=='RGB','top_margin':None,'head_height':None,'white_samples':all(p==(255,255,255) for p in samples)}
         if crown is not None and chin is not None:
             if not 0 <= crown < chin <= h: raise ValueError('Invalid final landmarks')
