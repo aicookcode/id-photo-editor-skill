@@ -1,0 +1,14 @@
+# Private inputs and results never belong in Git.
+*
+!/.gitignore
+!/README.md
+!/SKILL.md
+!/agents/
+!/agents/openai.yaml
+!/references/
+!/references/*.md
+!/scripts/
+!/scripts/*.py
+!/tests/
+!/tests/test_*.py
+!/requirements.txt
