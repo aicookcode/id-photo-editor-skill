@@ -1,2 +1,6 @@
 # ID Photo Editor
-Privacy-first skill. Install Pillow, read SKILL.md, run `python scripts/photo.py --help`. Use only private working directories for inputs and outputs. Never commit photographs, personal metadata or reports. Geometry automation does not prove visual fidelity or official acceptance.
+Privacy-first skill. Install Pillow, read `SKILL.md`, run `python scripts/gate.py --help`. Use only private working directories for inputs, masks, state and outputs. Never commit photographs, personal metadata or reports. The stage-01 profile is required; see `references/numeric-profile.md`. The independent stage-04 program checks decoded protected RGB pixels; neither it nor geometry automation proves identity, visual fidelity or official acceptance. An editor that cannot preserve authorized regions, original canvas and lossless RGB output must not be used. Run synthetic regression tests with `python -m unittest discover -s tests -v`.
+
+Stage 02 locks the optional whole-frame roll and recenter decision; stage 05 uses the locked plan and rejects outside-source pixels. Stage 06 measures final horizontal center, and stage 07 checks the applicable pose and composition rules. No body or head reshaping.
+
+Stage 02 also checks lighting by region and locks an optional explicitly authorized whole-frame tone gamma (0.8–1.25, default 1/no adjustment). Stage 05 applies it once before background calibration and encoding; stage 07 must visually recheck natural skin tone, highlights, shadows, and retained detail. Endpoint statistics are not an exposure pass/fail criterion.
