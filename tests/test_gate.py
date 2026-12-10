@@ -2,8 +2,8 @@ import sys,tempfile,unittest,json
 from pathlib import Path
 from PIL import Image,ImageDraw
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
-from gate import initialize,advance,check_edit,approve_retry,audit_fidelity,read_spec_file,preview_geometry
-from photo import HK_PROFILE
+from gate import initialize,advance,check_edit,approve_retry,audit_fidelity,read_spec_file,preview_geometry,publish,approve_rules,revise_rules,check_analysis,review_edit
+from test_profile_fixture import TEST_PROFILE
 from compare import compare,check_masks
 
 class GateTests(unittest.TestCase):
@@ -13,18 +13,40 @@ class GateTests(unittest.TestCase):
         Image.new('RGB',(1200,1600),'white').save(self.src); Image.new('RGB',(1200,1600),'white').save(self.cand)
         m=Image.new('L',(1200,1600),0); ImageDraw.Draw(m).rectangle((0,0,99,1599),fill=255); m.save(self.mask); Image.new('L',(1200,1600),0).save(self.bg)
         initialize(self.st,self.src)
+    def rules(self,spec=TEST_PROFILE):
+        advance(self.st,'rules','synthetic rules',passed=True,spec=spec)
+        publish(self.st,'rules','synthetic visible rule output')
+        approve_rules(self.st,1,'synthetic explicit approval')
+        check_analysis(self.st)
+    def plan(self):
+        return [{'id':'M01','item':'synthetic background','target':'authorized local edit'}] if Image.open(self.mask).getbbox() else []
+    def review(self,rows=None):
+        if rows is None: rows=[{'id':x['id'],'status':'pass','observation':'synthetic visual observation'} for x in self.plan()]
+        result=review_edit(self.st,rows)
+        publish(self.st,'edit','synthetic visible candidate and complete check table')
+        return result
+    def analysis(self,**kwargs):
+        kwargs.setdefault('edit_plan',self.plan())
+        result=advance(self.st,'analysis','synthetic plan',passed=True,**kwargs)
+        publish(self.st,'analysis','synthetic visible plan output')
+        return result
     def setup_rules(self):
-        advance(self.st,'rules','synthetic rules',passed=True,spec=HK_PROFILE)
-        advance(self.st,'analysis','synthetic plan',passed=True,editable_mask=self.mask,background_mask=self.bg)
+        self.rules()
+        self.analysis(editable_mask=self.mask,background_mask=self.bg)
     def edit(self):
-        return advance(self.st,'edit','synthetic edit',image=self.cand,source=self.src,mode='reference-edit')
+        permit=check_edit(self.st,user_reply='synthetic continuation')
+        if json.loads(self.st.read_text())['attempts']:
+            previous=self.cand; self.cand=self.cand.with_name('candidate-'+str(json.loads(self.st.read_text())['attempts']+1)+'.png'); self.cand.write_bytes(previous.read_bytes())
+        result=advance(self.st,'edit','synthetic edit',image=self.cand,source=self.src,mode='reference-edit',permit=permit)
+        self.review()
+        return result
     def test_order_and_reference(self):
         with self.assertRaises(ValueError): self.edit()
         with self.assertRaises(ValueError): advance(self.st,'rules','missing',passed=True)
         self.setup_rules()
         with self.assertRaises(ValueError): advance(self.st,'edit','test',image=self.cand,source=self.src,mode='text-to-image')
         for i in range(4):
-            check_edit(self.st); self.edit()
+            self.edit()
             with self.assertRaises(ValueError): advance(self.st,'crop','skip',passed=True)
             d=advance(self.st,'fidelity','visual rejection')
             self.assertTrue(d['awaiting_confirmation']); self.assertEqual(d['fidelity_report']['status'],'pass')
@@ -36,9 +58,113 @@ class GateTests(unittest.TestCase):
             if i<3:
                 approve_retry(self.st,'synthetic approval','plan')
                 with self.assertRaises(ValueError): approve_retry(self.st,'duplicate','plan')
+    def test_preflight_publication_and_continuation(self):
+        with self.assertRaises(ValueError): check_edit(self.st,user_reply='continue')
+        with self.assertRaises(ValueError): publish(self.st,'rules','not yet')
+        advance(self.st,'rules','rules',passed=True,spec=TEST_PROFILE)
+        with self.assertRaises(ValueError): advance(self.st,'analysis','early',passed=True,editable_mask=self.mask,background_mask=self.bg)
+        publish(self.st,'rules','visible rules')
+        with self.assertRaises(ValueError): advance(self.st,'analysis','unapproved',passed=True,editable_mask=self.mask,background_mask=self.bg)
+        approve_rules(self.st,1,'synthetic approval')
+        check_analysis(self.st)
+        advance(self.st,'analysis','plan',passed=True,editable_mask=self.mask,background_mask=self.bg,edit_plan=self.plan())
+        with self.assertRaises(ValueError): check_edit(self.st,user_reply='continue')
+        publish(self.st,'analysis','visible plan')
+        with self.assertRaises(ValueError): check_edit(self.st)
+        with self.assertRaises(ValueError): advance(self.st,'edit','direct',image=self.cand,source=self.src,mode='reference-edit')
+        token=check_edit(self.st,user_reply='new synthetic user continuation')
+        with self.assertRaises(ValueError): check_edit(self.st,user_reply='duplicate')
+        with self.assertRaises(ValueError): advance(self.st,'edit','bad permit',image=self.cand,source=self.src,mode='reference-edit',permit='fake')
+        result=advance(self.st,'edit','authorized',image=self.cand,source=self.src,mode='reference-edit',permit=token)
+        self.assertNotIn('edit_permit',result)
+        with self.assertRaises(ValueError): advance(self.st,'edit','reuse',image=self.cand,source=self.src,mode='reference-edit',permit=token)
+    def test_stage03_complete_review_and_publication_required(self):
+        self.rules(); items=self.plan()+[{'id':'M02','item':'synthetic collar','target':'top button closed'}]
+        self.analysis(editable_mask=self.mask,background_mask=self.bg,edit_plan=items)
+        permit=check_edit(self.st,user_reply='synthetic continue')
+        advance(self.st,'edit','synthetic candidate',image=self.cand,source=self.src,mode='reference-edit',permit=permit)
+        row={'id':'M01','status':'pass','observation':'synthetic observation'}
+        with self.assertRaises(ValueError): audit_fidelity(self.st)
+        with self.assertRaises(ValueError): publish(self.st,'edit','before review')
+        with self.assertRaisesRegex(ValueError,'Incomplete'): review_edit(self.st,[row])
+        with self.assertRaises(ValueError): review_edit(self.st,[row,row])
+        with self.assertRaises(ValueError): review_edit(self.st,[row,dict(row,id='M99')])
+        result=review_edit(self.st,[row,dict(row,id='M02')]); self.assertTrue(result['passed'])
+        with self.assertRaises(ValueError): audit_fidelity(self.st)
+        publish(self.st,'edit','synthetic visible photo and complete table')
+        self.assertEqual(audit_fidelity(self.st)['status'],'pass')
+    def test_stage03_failed_review_blocks_and_retries(self):
+        self.setup_rules(); permit=check_edit(self.st,user_reply='synthetic continue')
+        advance(self.st,'edit','synthetic candidate',image=self.cand,source=self.src,mode='reference-edit',permit=permit)
+        self.assertFalse(self.review([{'id':'M01','status':'unknown','observation':'synthetic uncertain result'}])['passed'])
+        with self.assertRaises(ValueError): audit_fidelity(self.st)
+        with self.assertRaises(ValueError): check_edit(self.st,user_reply='synthetic unauthorized retry')
+        approve_retry(self.st,'synthetic explicit confirmation','same complete plan')
+        self.edit()
+        self.assertEqual(audit_fidelity(self.st)['status'],'pass')
+    def test_stage03_plan_tampering_and_compatible_pre_analysis_state(self):
+        self.rules(); d=json.loads(self.st.read_text()); d['gate_version']=3; self.st.write_text(json.dumps(d))
+        self.assertTrue(check_analysis(self.st)['allowed'])
+        self.analysis(editable_mask=self.mask,background_mask=self.bg)
+        d=json.loads(self.st.read_text()); self.assertEqual(d['gate_version'],5); d['edit_plan'][0]['target']='modified'; self.st.write_text(json.dumps(d))
+        with self.assertRaisesRegex(ValueError,'checklist changed'): check_edit(self.st,user_reply='synthetic continue')
+    def test_rules_confirmation_loop(self):
+        advance(self.st,'rules','rules v1',passed=True,spec=TEST_PROFILE)
+        with self.assertRaises(ValueError): approve_rules(self.st,1,'approve before publication')
+        publish(self.st,'rules','visible v1')
+        with self.assertRaises(ValueError): check_analysis(self.st)
+        with self.assertRaises(ValueError): approve_rules(self.st,1,' ')
+        approve_rules(self.st,1,'synthetic approve v1')
+        self.assertTrue(check_analysis(self.st)['allowed'])
+        updated=dict(TEST_PROFILE,max_bytes=4000000)
+        d=revise_rules(self.st,updated,'complete revised rules v2','synthetic supplement')
+        self.assertEqual(d['rules_revision'],2); self.assertNotIn('rules_approval',d)
+        with self.assertRaises(ValueError): approve_rules(self.st,2,'not published')
+        with self.assertRaises(ValueError): check_analysis(self.st)
+        publish(self.st,'rules','visible v2')
+        with self.assertRaises(ValueError): approve_rules(self.st,1,'stale approval')
+        with self.assertRaises(ValueError): advance(self.st,'analysis','early',passed=True,editable_mask=self.mask,background_mask=self.bg)
+        d=revise_rules(self.st,updated,'complete revised rules v3','synthetic second supplement')
+        self.assertEqual(d['rules_revision'],3)
+        publish(self.st,'rules','visible v3')
+        approve_rules(self.st,3,'synthetic approve v3')
+        self.assertEqual(check_analysis(self.st)['revision'],3)
+        self.analysis(editable_mask=self.mask,background_mask=self.bg)
+        with self.assertRaises(ValueError): revise_rules(self.st,updated,'late revision','feedback')
+    def test_revised_adopted_values_used_for_export_and_numeric(self):
+        self.rules()
+        spec=dict(TEST_PROFILE,width=600,height=800,ratio=[3,4],format='PNG',background='visual',dpi=None,top=[.09,.10,.11],head=[.59,.60,.61],max_bytes=200000)
+        result=revise_rules(self.st,spec,'synthetic complete revised rules including all adopted values','synthetic user supplement')
+        self.assertEqual(result['profile'],spec)
+        with self.assertRaises(ValueError): check_analysis(self.st)
+        publish(self.st,'rules','synthetic visible full revised rule and parameter table')
+        approve_rules(self.st,2,'synthetic approval of revised values')
+        self.assertEqual(check_analysis(self.st)['profile'],spec)
+        Image.new('L',(1200,1600),0).save(self.mask); self.cand.unlink()
+        self.analysis(editable_mask=self.mask)
+        advance(self.st,'edit','lossless copy',image=self.cand,source=self.src,mode='no-edit',permit=check_edit(self.st,mode='no-edit'))
+        self.review()
+        advance(self.st,'fidelity','visual pass',passed=True)
+        out=self.out.with_suffix('.png')
+        d=advance(self.st,'crop','landmarks',passed=True,image=out,crown=160,chin=1120,center=600)
+        self.assertEqual(d['transform']['profile'],spec)
+        d=advance(self.st,'numeric','independent landmarks',passed=True,crown=80,chin=560,center=300)
+        self.assertEqual(d['numeric_report']['profile'],spec)
+        self.assertTrue(d['numeric_report']['numeric_pass'])
+        with Image.open(out) as im:
+            self.assertEqual(im.size,(600,800)); self.assertEqual(im.format,'PNG')
+
+    def test_rules_publication_tamper_rejected(self):
+        self.rules()
+        d=json.loads(self.st.read_text()); d['published']['rules']='different rule list'; self.st.write_text(json.dumps(d))
+        with self.assertRaises(ValueError): check_analysis(self.st)
+        with self.assertRaises(ValueError): advance(self.st,'analysis','tampered',passed=True,editable_mask=self.mask,background_mask=self.bg)
+    def test_old_state_rejected(self):
+        d=json.loads(self.st.read_text()); d.pop('gate_version'); self.st.write_text(json.dumps(d))
+        with self.assertRaisesRegex(ValueError,'restart'): check_edit(self.st,user_reply='continue')
     def test_delivery_and_mutation(self):
         self.setup_rules(); self.edit(); advance(self.st,'fidelity','visual pass',passed=True)
-        with self.assertRaises(ValueError): advance(self.st,'crop','override',passed=True,image=self.out,crown=300,chin=980,center=600,spec=dict(HK_PROFILE,width=5))
+        with self.assertRaises(ValueError): advance(self.st,'crop','override',passed=True,image=self.out,crown=300,chin=980,center=600,spec=dict(TEST_PROFILE,width=5))
         advance(self.st,'crop','landmarks',passed=True,image=self.out,crown=300,chin=980,center=600)
         with self.assertRaises(ValueError): advance(self.st,'numeric','bad landmarks',passed=True,crown=200,chin=1200,center=640)
         d=advance(self.st,'numeric','independent landmarks',passed=True,crown=112,chin=1200,center=640)
@@ -47,20 +173,54 @@ class GateTests(unittest.TestCase):
         advance(self.st,'visual','visual pass',passed=True); self.out.write_bytes(b'changed')
         with self.assertRaises(ValueError): advance(self.st,'delivery','test',passed=True)
     def test_protected_pixel_failure(self):
-        self.setup_rules(); im=Image.open(self.cand); im.putpixel((600,600),(254,255,255)); im.save(self.cand); self.edit()
-        d=advance(self.st,'fidelity','visual pass',passed=True)
+        self.setup_rules(); im=Image.open(self.cand); im.putpixel((600,600),(200,255,255)); im.save(self.cand); self.edit()
+        with self.assertRaisesRegex(ValueError,'Explicit visual assessment'): advance(self.st,'fidelity','visual pass',passed=True)
+        d=advance(self.st,'fidelity','synthetic visual rejection',passed=False)
         self.assertTrue(d['awaiting_confirmation']); self.assertEqual(d['fidelity_report']['protected_changed_pixels'],1)
         with self.assertRaises(ValueError): advance(self.st,'crop','skip',passed=True)
+    def test_minor_protected_variation_passes_numeric_and_visual(self):
+        self.setup_rules()
+        Image.new('RGB',(1200,1600),(253,254,255)).save(self.cand)
+        self.edit()
+        report=audit_fidelity(self.st)
+        self.assertEqual(report['status'],'pass')
+        self.assertEqual(report['protected_pixels'],1100*1600)
+        self.assertEqual(report['protected_changed_pixels'],report['protected_pixels'])
+        self.assertEqual(report['protected_mean_max_channel_delta'],2.0)
+        self.assertEqual(report['protected_p95_max_channel_delta'],2)
+        self.assertEqual(report['protected_fraction_over_12'],0)
+        self.assertEqual(advance(self.st,'fidelity','synthetic visual pass',passed=True)['stage'],4)
+    def test_minor_variation_does_not_override_visual_failure(self):
+        self.setup_rules(); im=Image.open(self.cand); im.putpixel((600,600),(253,255,255)); im.save(self.cand); self.edit()
+        self.assertEqual(audit_fidelity(self.st)['status'],'pass')
+        d=advance(self.st,'fidelity','synthetic visual rejection',passed=False)
+        self.assertTrue(d['awaiting_confirmation']); self.assertEqual(d['stage'],3)
+    def test_pervasive_moderate_delta_fails(self):
+        self.setup_rules(); Image.new('RGB',(1200,1600),(249,255,255)).save(self.cand); self.edit()
+        report=audit_fidelity(self.st)
+        self.assertEqual(report['pixel_diagnostic']['status'],'fail'); self.assertFalse(report['checks']['mean_channel_delta'])
+        self.assertTrue(report['checks']['max_channel_delta'])
+    def test_concentrated_large_delta_fails(self):
+        self.setup_rules(); im=Image.open(self.cand); ImageDraw.Draw(im).rectangle((500,500,699,699),fill=(239,255,255)); im.save(self.cand); self.edit()
+        report=audit_fidelity(self.st)
+        self.assertEqual(report['pixel_diagnostic']['status'],'fail'); self.assertFalse(report['checks']['fraction_over_12'])
+        self.assertTrue(report['checks']['mean_channel_delta'])
+    def test_no_edit_requires_exact_pixels(self):
+        Image.new('L',(1200,1600),0).save(self.mask)
+        im=Image.open(self.cand); im.putpixel((600,600),(254,255,255)); im.save(self.cand)
+        report=compare(self.src,self.cand,self.mask)
+        self.assertEqual(report['status'],'fail'); self.assertEqual(report['policy'],'exact-no-edit')
     def test_allowed_edit(self):
         self.setup_rules(); im=Image.open(self.cand); im.putpixel((10,600),(240,255,255)); im.save(self.cand); self.edit()
         preliminary=audit_fidelity(self.st); d=advance(self.st,'fidelity','visual pass',passed=True)
         self.assertEqual(preliminary,d['fidelity_report']); self.assertEqual(d['stage'],4); self.assertEqual(d['fidelity_report']['editable_changed_pixels'],1)
     def test_canvas_unknown(self):
         self.setup_rules(); Image.new('RGB',(600,800),'white').save(self.cand); self.edit()
-        d=advance(self.st,'fidelity','visual pass',passed=True)
-        self.assertEqual(d['fidelity_report']['status'],'unknown'); self.assertTrue(d['awaiting_confirmation'])
+        with self.assertRaisesRegex(ValueError,'Explicit visual assessment'): advance(self.st,'fidelity','visual pass',passed=True)
+        d=advance(self.st,'fidelity','synthetic visual pass',passed=True,pixel_review='Synthetic fixture: same aspect and visual content at smaller resolution')
+        self.assertEqual(d['fidelity_report']['pixel_diagnostic']['status'],'unavailable'); self.assertEqual(d['stage'],4)
     def test_mask_invalid(self):
-        advance(self.st,'rules','rules',passed=True,spec=HK_PROFILE)
+        self.rules()
         with self.assertRaises(ValueError): advance(self.st,'analysis','no mask',passed=True)
         Image.new('L',(1200,1600),255).save(self.mask)
         with self.assertRaises(ValueError): advance(self.st,'analysis','all editable',passed=True,editable_mask=self.mask,background_mask=self.bg)
@@ -72,15 +232,16 @@ class GateTests(unittest.TestCase):
         with self.assertRaises(ValueError): check_edit(self.st)
     def test_background_mask_does_not_authorize_stage03(self):
         bg=Image.open(self.bg); bg.putpixel((600,600),255); bg.save(self.bg); self.setup_rules()
-        im=Image.open(self.cand); im.putpixel((600,600),(254,255,255)); im.save(self.cand); self.edit()
-        d=advance(self.st,'fidelity','visual pass',passed=True)
-        self.assertEqual(d['fidelity_report']['protected_changed_pixels'],1)
+        im=Image.open(self.cand); im.putpixel((600,600),(200,255,255)); im.save(self.cand); self.edit()
+        d=advance(self.st,'fidelity','synthetic visual rejection',passed=False)
+        self.assertEqual(d['fidelity_report']['protected_changed_pixels'],1); self.assertTrue(d['awaiting_confirmation'])
     def test_no_edit_dynamic_gate(self):
-        s=dict(HK_PROFILE,width=600,height=800,ratio=[3,4],format='PNG',background='visual',dpi=None,top=[.09,.1,.11],head=[.59,.6,.61])
+        s=dict(TEST_PROFILE,width=600,height=800,ratio=[3,4],format='PNG',background='visual',dpi=None,top=[.09,.1,.11],head=[.59,.6,.61])
         Image.new('L',(1200,1600),0).save(self.mask); self.cand.unlink()
-        advance(self.st,'rules','other rules',passed=True,spec=s)
-        advance(self.st,'analysis','program only',passed=True,editable_mask=self.mask)
-        advance(self.st,'edit','lossless copy',image=self.cand,source=self.src,mode='no-edit')
+        self.rules(s)
+        self.analysis(editable_mask=self.mask)
+        advance(self.st,'edit','lossless copy',image=self.cand,source=self.src,mode='no-edit',permit=check_edit(self.st,mode='no-edit'))
+        self.review()
         self.assertEqual(audit_fidelity(self.st)['status'],'pass')
         advance(self.st,'fidelity','visual pass',passed=True)
         out=self.out.with_suffix('.png')
@@ -100,11 +261,11 @@ class GateTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'Duplicate'): read_spec_file(p)
     def test_icc_profile_changed(self):
         self.setup_rules(); im=Image.open(self.cand); im.save(self.cand,icc_profile=b'changed'); self.edit()
-        self.assertEqual(audit_fidelity(self.st)['status'],'unknown')
+        self.assertEqual(audit_fidelity(self.st)['pixel_diagnostic']['status'],'unavailable')
     def test_rotation_planned_at_analysis_and_preview_after_fidelity(self):
-        advance(self.st,'rules','rules',passed=True,spec=HK_PROFILE)
-        with self.assertRaises(ValueError): advance(self.st,'analysis','bad angle',passed=True,editable_mask=self.mask,background_mask=self.bg,roll=90)
-        advance(self.st,'analysis','whole frame roll plan',passed=True,editable_mask=self.mask,background_mask=self.bg,roll=3,recenter=True)
+        self.rules()
+        with self.assertRaises(ValueError): advance(self.st,'analysis','bad angle',passed=True,editable_mask=self.mask,background_mask=self.bg,roll=90,edit_plan=self.plan())
+        self.analysis(editable_mask=self.mask,background_mask=self.bg,roll=3,recenter=True)
         preview=self.st.with_name('preview.png')
         with self.assertRaises(ValueError): preview_geometry(self.st,preview)
         self.edit(); advance(self.st,'fidelity','visual pass',passed=True)
@@ -119,11 +280,12 @@ class GateTests(unittest.TestCase):
         with self.assertRaises(ValueError): check_edit(self.st)
     def test_tone_locked_and_no_edit_path(self):
         Image.new('L',(1200,1600),0).save(self.mask); self.cand.unlink()
-        advance(self.st,'rules','rules',passed=True,spec=HK_PROFILE)
+        self.rules()
         with self.assertRaises(ValueError):
-            advance(self.st,'analysis','bad tone',passed=True,editable_mask=self.mask,background_mask=self.bg,tone_gamma=2)
-        advance(self.st,'analysis','explicit whole-frame authorization',passed=True,editable_mask=self.mask,background_mask=self.bg,tone_gamma=.9)
-        advance(self.st,'edit','no visual edit',image=self.cand,source=self.src,mode='no-edit')
+            advance(self.st,'analysis','bad tone',passed=True,editable_mask=self.mask,background_mask=self.bg,tone_gamma=2,edit_plan=self.plan())
+        self.analysis(editable_mask=self.mask,background_mask=self.bg,tone_gamma=.9)
+        advance(self.st,'edit','no visual edit',image=self.cand,source=self.src,mode='no-edit',permit=check_edit(self.st,mode='no-edit'))
+        self.review()
         self.assertEqual(audit_fidelity(self.st)['status'],'pass')
         advance(self.st,'fidelity','visual pass',passed=True)
         with self.assertRaises(ValueError):
@@ -137,4 +299,34 @@ class GateTests(unittest.TestCase):
     def test_tone_plan_tampering(self):
         self.setup_rules(); d=json.loads(self.st.read_text()); d['tone_gamma']=.9; self.st.write_text(json.dumps(d))
         with self.assertRaises(ValueError): check_edit(self.st)
+    def test_maskless_model_full_gate_and_candidate_background(self):
+        self.rules()
+        with self.assertRaisesRegex(ValueError,'protected-region'): self.analysis()
+        self.analysis(protected_regions='Synthetic face, hair and body geometry protected')
+        with self.assertRaises(ValueError): check_edit(self.st)
+        Image.new('RGB',(600,800),'white').save(self.cand)
+        self.edit()
+        report=audit_fidelity(self.st)
+        self.assertEqual(report['pixel_diagnostic']['status'],'unavailable')
+        self.assertEqual(report['candidate_size'],[600,800])
+        with self.assertRaises(ValueError): advance(self.st,'fidelity','synthetic visual pass',passed=True)
+        advance(self.st,'fidelity','synthetic visual pass',passed=True,pixel_review='Synthetic same geometry; no pixel correspondence')
+        with self.assertRaises(ValueError): advance(self.st,'crop','missing candidate mask',passed=True,image=self.out,crown=200,chin=540,center=300)
+        bg=self.bg.with_name('candidate-bg.png'); Image.new('L',(600,800),0).save(bg)
+        d=advance(self.st,'crop','synthetic landmarks and safe mask',passed=True,image=self.out,crown=200,chin=540,center=300,background_mask=bg)
+        self.assertEqual(d['stage'],5)
+        self.assertEqual(d['crop_background_mask'],str(bg))
+    def test_maskless_visual_failure_stops(self):
+        self.rules(); self.analysis(protected_regions='Synthetic protected features'); self.edit()
+        d=advance(self.st,'fidelity','synthetic feature distortion',passed=False)
+        self.assertTrue(d['awaiting_confirmation'])
+        with self.assertRaises(ValueError): check_edit(self.st,user_reply='continue')
+    def test_maskless_protection_tampering(self):
+        self.rules(); self.analysis(protected_regions='Synthetic protected features')
+        d=json.loads(self.st.read_text()); d['protected_regions']='changed'; self.st.write_text(json.dumps(d))
+        with self.assertRaisesRegex(ValueError,'protection scope'): check_edit(self.st,user_reply='continue')
+    def test_model_invalid_candidate_blocks_even_visual_pass(self):
+        self.rules(); self.analysis(protected_regions='Synthetic protected features'); self.cand.write_bytes(b'invalid'); self.edit()
+        d=advance(self.st,'fidelity','synthetic pass',passed=True,pixel_review='synthetic review')
+        self.assertTrue(d['awaiting_confirmation']); self.assertEqual(d['fidelity_report']['status'],'fail')
 if __name__=='__main__': unittest.main()

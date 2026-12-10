@@ -6,14 +6,11 @@ import math
 from pathlib import Path
 from PIL import Image, ImageOps, ImageDraw, ImageFilter, ImageChops
 
-# Historical user-selected Hong Kong production profile; never silently used by gate.
-HK_PROFILE = dict(width=1280,height=1600,ratio=[4,5],max_bytes=5_000_000,
-                  format='JPEG',mode='RGB',top=[.06,.07,.08],head=[.64,.68,.72],
-                  background='#FFFFFF',dpi=300)
-
+# Required fields only; no default output profile.
+PROFILE_FIELDS = frozenset(('width','height','ratio','max_bytes','format','mode','top','head','background','dpi'))
 
 def validate_spec(spec):
-    if not isinstance(spec,dict) or set(spec)!=set(HK_PROFILE):
+    if not isinstance(spec,dict) or set(spec)!=PROFILE_FIELDS:
         raise ValueError('All profile fields must be explicitly supplied; unknown fields rejected')
     s=json.loads(json.dumps(spec,allow_nan=False))
     for key in ('width','height','max_bytes'):
