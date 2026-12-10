@@ -2,7 +2,7 @@ import sys,tempfile,unittest,json
 from pathlib import Path
 from PIL import Image,ImageDraw
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
-from gate import initialize,advance,check_edit,approve_retry,audit_fidelity,read_spec_file,preview_geometry,publish,approve_rules,revise_rules,check_analysis,review_edit
+from gate import initialize,advance,check_edit,approve_retry,audit_fidelity,read_spec_file,preview_geometry,publish,approve_rules,revise_rules,check_analysis,review_edit,accept_review
 from test_profile_fixture import TEST_PROFILE
 from compare import compare,check_masks
 
@@ -329,4 +329,60 @@ class GateTests(unittest.TestCase):
         self.rules(); self.analysis(protected_regions='Synthetic protected features'); self.cand.write_bytes(b'invalid'); self.edit()
         d=advance(self.st,'fidelity','synthetic pass',passed=True,pixel_review='synthetic review')
         self.assertTrue(d['awaiting_confirmation']); self.assertEqual(d['fidelity_report']['status'],'fail')
+    def test_user_accepts_disclosed_edit_without_retry(self):
+        self.setup_rules(); permit=check_edit(self.st,user_reply='continue')
+        advance(self.st,'edit','synthetic candidate',image=self.cand,source=self.src,mode='reference-edit',permit=permit)
+        review=review_edit(self.st,[{'id':'M01','status':'fail','observation':'synthetic preference mismatch'}],publication='displayed candidate and full table')
+        self.assertFalse(review['passed'])
+        with self.assertRaises(ValueError): audit_fidelity(self.st)
+        with self.assertRaises(ValueError): accept_review(self.st,'edit',' ','displayed issue')
+        d=accept_review(self.st,'edit','continue','user accepts disclosed preference mismatch')
+        self.assertFalse(d['edit_review']['passed']); self.assertEqual(d['attempts'],1)
+        self.assertEqual(d['candidate_sha'],review['candidate_sha'])
+        self.assertEqual(audit_fidelity(self.st)['status'],'pass')
+        advance(self.st,'fidelity','visual pass',passed=True)
+    def test_direct_retry_request_is_one_authorization(self):
+        self.setup_rules(); self.edit()
+        with self.assertRaises(ValueError): check_edit(self.st,retry_plan='adjust preference')
+        permit=check_edit(self.st,user_reply='adjust highlight',retry_plan='authorized local correction')
+        with self.assertRaises(ValueError): check_edit(self.st,user_reply='another permit')
+        new=self.cand.with_name('retry.png'); new.write_bytes(self.cand.read_bytes())
+        d=advance(self.st,'edit','synthetic retry',image=new,source=self.src,mode='reference-edit',permit=permit)
+        self.assertEqual(d['attempts'],2); self.assertNotIn('edit_user_acceptance',d)
+    def test_fidelity_subjective_acceptance_retains_candidate(self):
+        self.setup_rules(); self.edit()
+        d=advance(self.st,'fidelity','synthetic aesthetic issue only',visual_only=True)
+        self.assertEqual(d['candidate'],str(self.cand)); self.assertEqual(d['stage'],3)
+        d=accept_review(self.st,'fidelity','continue','user accepts aesthetic issue')
+        self.assertEqual(d['stage'],4); self.assertFalse(d['events'][-2]['visual_pass'])
+        self.assertTrue(d['events'][-2]['user_accepted'])
+        advance(self.st,'crop','landmarks',passed=True,image=self.out,crown=300,chin=980,center=600)
+    def test_fidelity_hard_failure_cannot_be_accepted(self):
+        self.setup_rules(); self.edit()
+        advance(self.st,'fidelity','synthetic actual identity change')
+        with self.assertRaises(ValueError): accept_review(self.st,'fidelity','continue','accept')
+        with self.assertRaises(ValueError): advance(self.st,'crop','skip',passed=True)
+    def test_invalid_candidate_cannot_be_accepted(self):
+        self.setup_rules(); self.cand.write_bytes(b'invalid'); self.edit()
+        d=advance(self.st,'fidelity','synthetic corrupt file',visual_only=True)
+        self.assertFalse(d['pending_review']['visual_only'])
+        with self.assertRaises(ValueError): accept_review(self.st,'fidelity','continue','accept')
+    def test_visual_acceptance_does_not_skip_numeric(self):
+        self.setup_rules(); self.edit(); advance(self.st,'fidelity','visual pass',passed=True)
+        advance(self.st,'crop','landmarks',passed=True,image=self.out,crown=300,chin=980,center=600)
+        with self.assertRaises(ValueError): advance(self.st,'numeric','bad landmarks',passed=True,crown=200,chin=1200,center=640)
+        with self.assertRaises(ValueError): accept_review(self.st,'visual','continue','accept')
+        advance(self.st,'numeric','independent landmarks',passed=True,crown=112,chin=1200,center=640)
+        advance(self.st,'visual','synthetic subjective shade issue',visual_only=True)
+        with self.assertRaises(ValueError): advance(self.st,'delivery','skip',passed=True)
+        d=accept_review(self.st,'visual','continue','user accepts disclosed shade issue')
+        self.assertEqual(d['stage'],7); self.assertFalse(d['events'][-2]['visual_pass'])
+        self.assertEqual(advance(self.st,'delivery','disclosed final report',passed=True)['stage'],8)
+    def test_visual_official_failure_still_blocks(self):
+        self.setup_rules(); self.edit(); advance(self.st,'fidelity','visual pass',passed=True)
+        advance(self.st,'crop','landmarks',passed=True,image=self.out,crown=300,chin=980,center=600)
+        advance(self.st,'numeric','independent landmarks',passed=True,crown=112,chin=1200,center=640)
+        advance(self.st,'visual','synthetic official requirement failure')
+        with self.assertRaises(ValueError): accept_review(self.st,'visual','continue','accept')
+        with self.assertRaises(ValueError): advance(self.st,'delivery','skip',passed=True)
 if __name__=='__main__': unittest.main()

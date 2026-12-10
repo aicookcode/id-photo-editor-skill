@@ -161,7 +161,11 @@ def edit_ready(d):
         if bool(mask.getbbox())!=bool(d['edit_plan']): raise ValueError('Stage 03 checklist and authorized mask must agree')
     return bool(d['edit_plan'])
 
-def check_edit(state,*,mode='reference-edit',user_reply=None):
+def check_edit(state,*,mode='reference-edit',user_reply=None,retry_plan=None):
+    if retry_plan is not None:
+        if mode!='reference-edit' or not user_reply or not user_reply.strip():
+            raise ValueError('A direct user edit request and retry plan are required')
+        approve_retry(state,user_reply,retry_plan)
     p,d=load(state)
     model_edit=edit_ready(d)
     if d.get('edit_permit'): raise ValueError('A one-use edit permit is already outstanding; no second generation')
@@ -178,19 +182,23 @@ def check_edit(state,*,mode='reference-edit',user_reply=None):
 
 def approve_retry(state,evidence,plan,*,editable_mask=None,background_mask=None):
     p,d=load(state)
-    if not d.get('awaiting_confirmation') or d['stage']!=3: raise ValueError('No failed stage 03 or 04 review awaiting confirmation')
+    # A direct request to change an already displayed candidate is sufficient.
+    if d['stage']!=3 or not d.get('published',{}).get('edit') or not d.get('edit_review'):
+        raise ValueError('No displayed stage 03 candidate available for retry')
+    if not d['edit_plan']: raise ValueError('No-edit path cannot invoke a model; revise the plan')
     if not evidence.strip() or not plan.strip(): raise ValueError('User confirmation and approved plan required')
     if editable_mask is not None or background_mask is not None:
         bind_masks(p,d,editable_mask or d.get('editable_mask'),background_mask or d.get('background_mask'),model_edit=bool(d['edit_plan']))
     d['events'].append({'step':'approve-retry','evidence':evidence,'plan':plan,'attempt':d['attempts']+1,
                         'editable_mask_sha':d.get('editable_mask_sha'),'background_mask_sha':d.get('background_mask_sha')})
     d['published'].pop('edit',None)
-    for key in ('edit_review','edit_review_sha','edit_publication_sha','candidate','candidate_sha'): d.pop(key,None)
+    for key in ('edit_review','edit_review_sha','edit_publication_sha','edit_user_acceptance','pending_review','fidelity_report','candidate','candidate_sha'): d.pop(key,None)
     d.update(awaiting_confirmation=False,approved_attempt=d['attempts']+1,stage=2)
     save(p,d); return d
 
-def review_edit(state,rows):
+def review_edit(state,rows,*,publication=None):
     p,d=load(state)
+    if publication is not None and not publication.strip(): raise ValueError('Actual visible stage output evidence required')
     if d['stage']!=3 or d.get('awaiting_confirmation') or d.get('edit_review'):
         raise ValueError('Review only the current unreviewed stage 03 candidate')
     if not isinstance(rows,list): raise ValueError('Review must be a list')
@@ -209,14 +217,52 @@ def review_edit(state,rows):
             'rows':checked,'passed':all(x['status']=='pass' for x in checked)}
     d['edit_review']=review; d['edit_review_sha']=canonical_digest(review)
     d['events'].append({'step':'review-edit',**review})
-    save(p,d); return review
+    save(p,d)
+    if publication is not None: publish(state,'edit',publication)
+    return review
+
+def accept_review(state,step,user_reply,evidence):
+    """Accept disclosed subjective issues, never an objective or identity failure."""
+    p,d=load(state)
+    if not user_reply.strip() or not evidence.strip(): raise ValueError('Actual user continuation and disclosed issues required')
+    if not d.get('awaiting_confirmation'): raise ValueError('No review awaiting a decision')
+    if step=='edit':
+        if d['stage']!=3 or d.get('pending_review') or not d.get('published',{}).get('edit'):
+            raise ValueError('No displayed stage 03 review awaiting acceptance')
+        review=require_edit_review(d)
+        if review['passed'] or d.get('edit_publication_sha')!=canonical_digest([d['edit_review_sha'],d['published']['edit']]):
+            raise ValueError('Missing or stale stage 03 review')
+        acceptance={'candidate_sha':d['candidate_sha'],'review_sha':d['edit_review_sha'],'user_reply':user_reply,'evidence':evidence}
+        d['edit_user_acceptance']=acceptance
+    elif step in ('fidelity','visual'):
+        pending=d.get('pending_review',{})
+        expected=3 if step=='fidelity' else 6
+        artifact=d.get('candidate_sha') if step=='fidelity' else d.get('output_sha')
+        if d['stage']!=expected or pending.get('step')!=step or not pending.get('visual_only') or pending.get('artifact_sha')!=artifact:
+            raise ValueError('Only a disclosed subjective visual issue may be accepted')
+        if step=='fidelity':
+            report=d.get('fidelity_report',{})
+            if report.get('status')!='pass' or report.get('candidate_sha')!=artifact or report.get('protection_sha')!=d['protection_sha']:
+                raise ValueError('Objective fidelity audit must pass')
+        elif not d.get('numeric_report',{}).get('numeric_pass'):
+            raise ValueError('Objective numeric checks must pass')
+        d['events'].append({'step':step,'passed':True,'visual_pass':False,'user_accepted':True,'user_reply':user_reply,'evidence':evidence,'original_review':pending})
+        d['stage']+=1
+        d.pop('pending_review',None)
+    else: raise ValueError('Only edit, fidelity and visual reviews support user acceptance')
+    d['events'].append({'step':'accept-review','review_step':step,'user_reply':user_reply,'evidence':evidence,'artifact_sha':d.get('output_sha') if step=='visual' else d.get('candidate_sha')})
+    d['awaiting_confirmation']=False
+    save(p,d); return d
 
 def audit_fidelity(state):
     _,d=load(state)
     if d['stage']!=3 or d.get('awaiting_confirmation'): raise ValueError('No current candidate for stage 04')
-    if (not d.get('published',{}).get('edit') or not require_edit_review(d)['passed']
+    review=require_edit_review(d)
+    accepted=d.get('edit_user_acceptance',{})
+    user_accepted=(accepted.get('candidate_sha')==d.get('candidate_sha') and accepted.get('review_sha')==d['edit_review_sha'] and bool(accepted.get('user_reply')) and bool(accepted.get('evidence')))
+    if (not d.get('published',{}).get('edit') or not (review['passed'] or user_accepted)
         or d.get('edit_publication_sha')!=canonical_digest([d.get('edit_review_sha'),d['published']['edit']])):
-        raise ValueError('Stage 03 full checklist must pass and photo/report must be published before stage 04')
+        raise ValueError('Stage 03 checklist and published photo required; accept disclosed issues or retry before stage 04')
     if d['edit_plan']:
         report=audit_model(d['original'],d['candidate'],d.get('editable_mask'))
     else:
@@ -225,15 +271,16 @@ def audit_fidelity(state):
     return report
 
 def advance(state,step,evidence,*,image=None,mode=None,source=None,passed=False,crown=None,chin=None,center=None,
-            spec=None,editable_mask=None,background_mask=None,roll=None,recenter=None,tone_gamma=None,permit=None,edit_plan=None,protected_regions=None,pixel_review=None):
+            spec=None,editable_mask=None,background_mask=None,roll=None,recenter=None,tone_gamma=None,permit=None,edit_plan=None,protected_regions=None,pixel_review=None,visual_only=False):
     p,d=load(state)
-    if d.get('awaiting_confirmation'): raise ValueError('Awaiting explicit user confirmation; use approve-retry')
+    if d.get('awaiting_confirmation'): raise ValueError('Awaiting user decision; accept-review or request an authorized retry')
     if d['stage']>=len(STEPS) or STEPS[d['stage']]!=step: raise ValueError('Wrong stage or already finished')
     if not evidence.strip(): raise ValueError('Evidence required')
     if step!='rules' and spec is not None: raise ValueError('Profile may only be supplied during stage 01')
     if (step!='analysis' and editable_mask is not None) or (step not in ('analysis','crop') and background_mask is not None): raise ValueError('Masks may only be bound during stage 02, approved retry or stage 05 background calibration')
     if protected_regions is not None and step!='analysis': raise ValueError('Protection scope only set during stage 02')
     if pixel_review is not None and step!='fidelity': raise ValueError('Pixel review only valid during stage 04')
+    if visual_only and (passed or step not in ('fidelity','visual')): raise ValueError('Visual-only classification applies only to a failed stage 04 or 07 review')
     if (roll is not None or recenter is not None or tone_gamma is not None) and step!='analysis': raise ValueError('Geometry and tone may only be planned in stage 02')
     if step!='analysis' and edit_plan is not None: raise ValueError('Stage 03 plan only set during stage 02')
     if step!='edit' and permit is not None: raise ValueError('Permit only valid for stage 03')
@@ -282,13 +329,15 @@ def advance(state,step,evidence,*,image=None,mode=None,source=None,passed=False,
         # Never accept a model-supplied program report or skip the local audit.
         report=audit_fidelity(state)
         diagnostic=report.get('pixel_diagnostic',{})
-        if passed and report['status']=='pass' and d['edit_plan'] and diagnostic.get('status')!='pass':
+        if (passed or visual_only) and report['status']=='pass' and d['edit_plan'] and diagnostic.get('status')!='pass':
             if not isinstance(pixel_review,str) or not pixel_review.strip(): raise ValueError('Explicit visual assessment of unavailable or flagged pixel diagnostic required')
             report['pixel_review']=pixel_review
         d['fidelity_report']=report
         if not passed or report['status']!='pass':
             d['events'].append({'step':step,'passed':False,'visual_pass':bool(passed),'evidence':evidence,'program_report':report})
-            d.pop('candidate'); d.pop('candidate_sha'); d['awaiting_confirmation']=True
+            # Preserve the current candidate so the user can choose without regenerating.
+            d['pending_review']={'step':'fidelity','visual_only':bool(visual_only and report['status']=='pass'),'artifact_sha':d['candidate_sha'],'evidence':evidence}
+            d['awaiting_confirmation']=True
             save(p,d); return d
     elif step=='crop':
         report=d.get('fidelity_report',{})
@@ -316,6 +365,11 @@ def advance(state,step,evidence,*,image=None,mode=None,source=None,passed=False,
         report=inspect(d['output'],crown,chin,d['profile'],center=center)
         if not report['numeric_pass']: raise ValueError('Numeric check failed: '+json.dumps(report['checks']))
         d['numeric_report']=report
+    elif step=='visual' and not passed:
+        d['pending_review']={'step':'visual','visual_only':bool(visual_only),'artifact_sha':d['output_sha'],'evidence':evidence}
+        d['events'].append({'step':'visual','passed':False,'evidence':evidence,'visual_only':bool(visual_only)})
+        d['awaiting_confirmation']=True
+        save(p,d); return d
     elif not passed: raise ValueError('Failed or unknown check cannot advance')
     event={'step':step,'passed':True,'evidence':evidence}
     if step=='edit': event.update(candidate_path=d['candidate'],candidate_sha=d['candidate_sha'],attempt=d['attempts'])
@@ -348,33 +402,36 @@ def read_spec_file(path):
 def main():
     p=argparse.ArgumentParser(description=__doc__); sub=p.add_subparsers(dest='cmd',required=True)
     i=sub.add_parser('init'); i.add_argument('state'); i.add_argument('original')
-    a=sub.add_parser('advance'); a.add_argument('state'); a.add_argument('step',choices=STEPS); a.add_argument('--evidence',required=True); a.add_argument('--pass',dest='passed',action='store_true'); a.add_argument('--image'); a.add_argument('--source'); a.add_argument('--mode'); a.add_argument('--crown',type=float); a.add_argument('--chin',type=float); a.add_argument('--center',type=float); a.add_argument('--spec'); a.add_argument('--editable-mask'); a.add_argument('--background-mask'); a.add_argument('--roll',type=float); a.add_argument('--recenter',action='store_true',default=None); a.add_argument('--tone-gamma',type=float); a.add_argument('--permit'); a.add_argument('--edit-plan'); a.add_argument('--protected-regions'); a.add_argument('--pixel-review')
+    a=sub.add_parser('advance'); a.add_argument('state'); a.add_argument('step',choices=STEPS); a.add_argument('--evidence',required=True); a.add_argument('--pass',dest='passed',action='store_true'); a.add_argument('--image'); a.add_argument('--source'); a.add_argument('--mode'); a.add_argument('--crown',type=float); a.add_argument('--chin',type=float); a.add_argument('--center',type=float); a.add_argument('--spec'); a.add_argument('--editable-mask'); a.add_argument('--background-mask'); a.add_argument('--roll',type=float); a.add_argument('--recenter',action='store_true',default=None); a.add_argument('--tone-gamma',type=float); a.add_argument('--permit'); a.add_argument('--edit-plan'); a.add_argument('--protected-regions'); a.add_argument('--pixel-review'); a.add_argument('--visual-only',action='store_true')
     g=sub.add_parser('preview-geometry'); g.add_argument('state'); g.add_argument('destination')
-    k=sub.add_parser('check-edit'); k.add_argument('state'); k.add_argument('--mode',choices=('reference-edit','no-edit'),default='reference-edit'); k.add_argument('--user-reply')
+    k=sub.add_parser('check-edit'); k.add_argument('state'); k.add_argument('--mode',choices=('reference-edit','no-edit'),default='reference-edit'); k.add_argument('--user-reply'); k.add_argument('--retry-plan')
     u=sub.add_parser('publish'); u.add_argument('state'); u.add_argument('step',choices=('rules','analysis','edit')); u.add_argument('--evidence',required=True)
     q=sub.add_parser('approve-rules'); q.add_argument('state'); q.add_argument('--revision',type=int,required=True); q.add_argument('--user-reply',required=True)
     w=sub.add_parser('revise-rules'); w.add_argument('state'); w.add_argument('--spec',required=True); w.add_argument('--evidence',required=True); w.add_argument('--user-feedback',required=True)
     j=sub.add_parser('check-analysis'); j.add_argument('state')
-    t=sub.add_parser('review-edit'); t.add_argument('state'); t.add_argument('--checks',required=True)
+    t=sub.add_parser('review-edit'); t.add_argument('state'); t.add_argument('--checks',required=True); t.add_argument('--publication')
+    ac=sub.add_parser('accept-review'); ac.add_argument('state'); ac.add_argument('step',choices=('edit','fidelity','visual')); ac.add_argument('--user-reply',required=True); ac.add_argument('--evidence',required=True)
     f=sub.add_parser('audit-fidelity'); f.add_argument('state')
     r=sub.add_parser('approve-retry'); r.add_argument('state'); r.add_argument('--evidence',required=True); r.add_argument('--plan',required=True); r.add_argument('--editable-mask'); r.add_argument('--background-mask')
     v=p.parse_args()
     if v.cmd=='init': initialize(v.state,v.original)
-    elif v.cmd=='check-edit': print(json.dumps({'permit':check_edit(v.state,mode=v.mode,user_reply=v.user_reply),'mode':v.mode}))
+    elif v.cmd=='check-edit': print(json.dumps({'permit':check_edit(v.state,mode=v.mode,user_reply=v.user_reply,retry_plan=v.retry_plan),'mode':v.mode}))
     elif v.cmd=='publish':
         d=publish(v.state,v.step,v.evidence); print(json.dumps({'published':v.step,'rules_revision':d['rules_revision'],'rules_publication_sha':d['rules_publication_sha']}))
     elif v.cmd=='approve-rules':
-        d=approve_rules(v.state,v.revision,v.user_reply); print(json.dumps({'approved_revision':d['rules_revision']}))
+        d=approve_rules(v.state,v.revision,v.user_reply); print(json.dumps({'approved_revision':d['rules_revision'],'allowed':True,'profile':d['profile']}))
     elif v.cmd=='revise-rules':
         d=revise_rules(v.state,read_spec_file(v.spec),v.evidence,v.user_feedback); print(json.dumps({'rules_revision':d['rules_revision'],'awaiting_publication_and_approval':True,'profile':d['profile']}))
     elif v.cmd=='check-analysis': print(json.dumps(check_analysis(v.state)))
     elif v.cmd=='preview-geometry': print(json.dumps(preview_geometry(v.state,v.destination),indent=2))
-    elif v.cmd=='review-edit': print(json.dumps(review_edit(v.state,json.loads(private(v.checks).read_text())),indent=2,ensure_ascii=False))
+    elif v.cmd=='review-edit': print(json.dumps(review_edit(v.state,json.loads(private(v.checks).read_text()),publication=v.publication),indent=2,ensure_ascii=False))
+    elif v.cmd=='accept-review':
+        d=accept_review(v.state,v.step,v.user_reply,v.evidence); print(json.dumps({'accepted_review':v.step,'stage':d['stage'],'visual_pass':False,'user_accepted':True}))
     elif v.cmd=='audit-fidelity': print(json.dumps(audit_fidelity(v.state),indent=2))
     elif v.cmd=='approve-retry': approve_retry(v.state,v.evidence,v.plan,editable_mask=v.editable_mask,background_mask=v.background_mask); print('Retry authorized for one attempt')
     else:
         spec=read_spec_file(v.spec) if v.spec else None
-        result=advance(v.state,v.step,v.evidence,image=v.image,mode=v.mode,source=v.source,passed=v.passed,crown=v.crown,chin=v.chin,center=v.center,spec=spec,editable_mask=v.editable_mask,background_mask=v.background_mask,roll=v.roll,recenter=v.recenter,tone_gamma=v.tone_gamma,permit=v.permit,edit_plan=json.loads(private(v.edit_plan).read_text()) if v.edit_plan else None,protected_regions=v.protected_regions,pixel_review=v.pixel_review)
+        result=advance(v.state,v.step,v.evidence,image=v.image,mode=v.mode,source=v.source,passed=v.passed,crown=v.crown,chin=v.chin,center=v.center,spec=spec,editable_mask=v.editable_mask,background_mask=v.background_mask,roll=v.roll,recenter=v.recenter,tone_gamma=v.tone_gamma,permit=v.permit,edit_plan=json.loads(private(v.edit_plan).read_text()) if v.edit_plan else None,protected_regions=v.protected_regions,pixel_review=v.pixel_review,visual_only=v.visual_only)
         print(json.dumps(result,indent=2))
         if result.get('awaiting_confirmation'): raise SystemExit(2)
 if __name__=='__main__': main()
